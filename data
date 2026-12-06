@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""
+Client-ready data cleaning demo.
+Usage:
+    python clean_data.py sample_input.xlsx cleaned_output.xlsx
+Requires:
+    pip install pandas openpyxl
+"""
+import sys
+import re
+from pathlib import Path
+import pandas as pd
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
+
+REQUIRED = ["Order ID", "Customer Name", "Email", "Order Date", "City", "Amount", "Status"]
+
+def clean_email(value):
+    if pd.isna(value) or str(value).strip() == "":
+        return None
+    value = str(value).strip().lower().replace(" ", "")
+    return value
+
+def parse_amount(value):
+    if pd.isna(value) or str(value).strip().lower() in {"", "n/a", "na", "none"}:
+        return None
+    cleaned = re.sub(r"[^0-9.\-]", "", str(value).replace(",", ""))
+    try:
+        return float(cleaned) if cleaned else None
+    except ValueError:
+        return None
+
+def main(input_file, output_file):
+    source = pd.read_excel(input_file, dtype=object)
+    missing_cols = [c for c in REQUIRED if c not in source.columns]
+    if missing_cols:
+        raise ValueError(f"Input is missing required columns: {missing_cols}")
+
+    raw = source.copy()
+    df = source.copy()
+    issues = []
+
+    # Standardise text fields.
+    for col in ["Order ID", "Customer Name", "City", "Status"]:
+        df[col] = df[col].apply(lambda x: str(x).strip() if pd.notna(x) else None)
+    df["Customer Name"] = df["Customer Name"].apply(
+        lambda x: " ".join(x.split()).title() if x else None
+    )
+    df["City"] = df["City"].apply(lambda x: x.title() if x else None)
+    df["Status"] = df["Status"].apply(lambda x: x.title() if x else None)
+    df["Email"] = df["Email"].apply(clean_email)
+
+    # Parse dates and numeric amounts.
+    df["Order Date"] = pd.to_datetime(df["Order Date"], errors="coerce", dayfirst=True)
+    df["Amount"] = df["Amount"].apply(parse_amount)
+
+    # Record validation issues without silently deleting problematic records.
+    for idx, row in df.iterrows():
+        excel_row = idx + 2
+        if not row["Order ID"]:
+            issues.append([excel_row, "Order ID", "Missing order identifier", "Review record"])
+        if not row["Customer Name"]:
+            issues.append([excel_row, "Customer Name", "Missing customer name", "Review record"])
+        if not row["Email"]:
+            issues.append([excel_row, "Email", "Missing email", "Needs correction"])
+        elif not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", row["Email"]):
+            issues.append([excel_row, "Email", "Invalid email format", "Needs correction"])
+        if pd.isna(row["Order Date"]):
+            issues.append([excel_row, "Order Date", "Invalid or missing date", "Needs correction"])
+        if row["Amount"] is None or pd.isna(row["Amount"]):
+            issues.append([excel_row, "Amount", "Invalid or missing amount", "Needs correction"])
+        elif row["Amount"] < 0:
+            issues.append([excel_row, "Amount", "Negative amount", "Review record"])
+        if not row["City"]:
+            issues.append([excel_row, "City", "Missing city", "Needs correction"])
+
+    # Remove exact duplicate rows; retain the first occurrence.
+    before = len(df)
+    df = df.drop_duplicates()
+    exact_duplicates_removed = before - len(df)
+
+    # Identify duplicate order IDs and retain the first row for this demo.
+    duplicate_ids = df["Order ID"].duplicated(keep="first") & df["Order ID"].notna()
+    duplicate_id_count = int(duplicate_ids.sum())
+    for idx in df.index[duplicate_ids]:
+        issues.append([idx + 2, "Order ID", "Duplicate order ID", "Duplicate row excluded"])
+    df = df.loc[~duplicate_ids].copy()
+
+    # Keep all unique records, including rows needing human review.
+    df["Data Quality Status"] = "Review"
+    email_ok = df["Email"].fillna("").str.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    valid = (
+        df["Order ID"].notna() & df["Customer Name"].notna() &
+        email_ok & df["Order Date"].notna() &
+        df["Amount"].notna() & (df["Amount"] >= 0) &
+        df["City"].notna()
+    )
+    df.loc[valid, "Data Quality Status"] = "Clean"
+    df["Order Date"] = df["Order Date"].dt.strftime("%Y-%m-%d")
+
+    issues_df = pd.DataFrame(issues, columns=["Source Excel Row", "Field", "Issue", "Recommended Action"])
+    if issues_df.empty:
+        issues_df = pd.DataFrame(columns=["Source Excel Row", "Field", "Issue", "Recommended Action"])
+
+    summary = pd.DataFrame([
+        ["Input rows", len(raw)],
+        ["Output rows", len(df)],
+        ["Exact duplicate rows removed", exact_duplicates_removed],
+        ["Duplicate order IDs excluded", duplicate_id_count],
+        ["Rows marked Clean", int((df["Data Quality Status"] == "Clean").sum())],
+        ["Rows requiring Review", int((df["Data Quality Status"] == "Review").sum())],
+        ["Validation issues logged", len(issues_df)],
+    ], columns=["Metric", "Value"])
+
+    with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
+        raw.to_excel(writer, sheet_name="Raw Data", index=False)
+        df.to_excel(writer, sheet_name="Cleaned Data", index=False)
+        issues_df.to_excel(writer, sheet_name="Issues Log", index=False)
+        summary.to_excel(writer, sheet_name="Summary", index=False)
+
+    # Apply readable formatting.
+    from openpyxl import load_workbook
+    wb = load_workbook(output_file)
+    for ws in wb.worksheets:
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+        for cell in ws[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="17365D")
+            cell.alignment = Alignment(horizontal="center")
+        for col_cells in ws.columns:
+            letter = get_column_letter(col_cells[0].column)
+            width = min(max(max(len(str(c.value or "")) for c in col_cells) + 2, 12), 38)
+            ws.column_dimensions[letter].width = width
+    wb.save(output_file)
+    print(f"Saved cleaned workbook: {output_file}")
+    print(summary.to_string(index=False))
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        print("Usage: python clean_data.py input.xlsx output.xlsx")
+        raise SystemExit(2)
+    main(Path(sys.argv[1]), Path(sys.argv[2]))
